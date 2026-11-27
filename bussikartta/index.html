@@ -218,24 +218,37 @@
 
     //zipit palvelimelle: https://opendata.waltti.fi/docs
     let mqttReady = false;
+    let mqttState = "connecting";
+    let gtfsReady = false;
     let currentTopic = null;
     let hashTimeout;
 
-    function updateMqttSubscription() {
-      if (!mqttReady) return;
-      const newTopic = "/gtfsrt/vp/" + CITY.topic + "/#";
+    function updateStatus() {
+      const gtfsText = gtfsReady ? "GTFS loaded" : "Loading GTFS...";
+      document.getElementById("status").innerText = gtfsText + " | MQTT " + mqttState;
+    }
 
-      // unsubscribe vanha
+    function updateMqttSubscription() {
+      if (!mqttReady || !client.connected) return;
+
+      const newTopic = "/gtfsrt/vp/" + CITY.topic + "/#";
+      if (currentTopic === newTopic) return;
+
+      // Poista edellisen kaupungin tilaus.
       if (currentTopic) {
-        client.unsubscribe(currentTopic);
+        client.unsubscribe(currentTopic, err => {
+          if (err) console.warn("MQTT unsubscribe error:", err);
+        });
       }
 
-      // subscribe uusi
-      client.subscribe(newTopic);
-
       currentTopic = newTopic;
-
-      console.log("MQTT subscribed to:", newTopic);
+      client.subscribe(newTopic, { qos: 0 }, err => {
+        if (err) {
+          console.error("MQTT subscribe error:", newTopic, err);
+        } else {
+          console.log("MQTT subscribed to:", newTopic);
+        }
+      });
     }
     function resetLiveState() {
 
@@ -360,7 +373,8 @@
         { header: true, skipEmptyLines: true }
       ).data;
       drawAllRoutes();
-      document.getElementById("status").innerText = "GTFS loaded";
+      gtfsReady = true;
+      updateStatus();
     }
 
     // ---------------------------
@@ -593,18 +607,58 @@
     // 📡 MQTT
     // ---------------------------
     const client = mqtt.connect("wss://mqtt.digitransit.fi", {
+      protocolVersion: 4,       // MQTT 3.1.1
       clean: true,
-      connectTimeout: 4000,
+      connectTimeout: 10000,
+      reconnectPeriod: 5000,    // Yritä uudelleen 5 sekunnin välein
+      keepalive: 30,
+      resubscribe: false,       // Tilaukset tehdään itse connect-tapahtumassa
       clientId: 'gtfs_' + Math.random().toString(16).slice(2),
       username: 'user',
       password: 'userpass'
     });
 
     client.on("connect", () => {
-      document.getElementById("status").innerText = "MQTT connected";
-      client.subscribe("/gtfsrt/vp/digitraffic/#"); //junat
+      console.log("MQTT connected");
       mqttReady = true;
-      //updateMqttSubscription();
+      mqttState = "connected";
+      currentTopic = null;
+      updateStatus();
+
+      // Junien sijaintitiedot.
+      client.subscribe("/gtfsrt/vp/digitraffic/#", { qos: 0 }, err => {
+        if (err) console.error("Train subscribe error:", err);
+        else console.log("MQTT subscribed to train data");
+      });
+
+      // Valitun kaupungin bussit. Toimii myös, jos GTFS-lataus
+      // valmistuu vasta MQTT-yhteyden muodostumisen jälkeen.
+      updateMqttSubscription();
+    });
+
+    client.on("reconnect", () => {
+      console.log("MQTT reconnecting...");
+      mqttReady = false;
+      mqttState = "reconnecting";
+      updateStatus();
+    });
+
+    client.on("offline", () => {
+      console.log("MQTT offline");
+      mqttReady = false;
+      mqttState = "offline";
+      updateStatus();
+    });
+
+    client.on("close", () => {
+      console.log("MQTT connection closed");
+      mqttReady = false;
+      mqttState = "disconnected";
+      updateStatus();
+    });
+
+    client.on("error", err => {
+      console.error("MQTT error:", err);
     });
 
     client.on("message", (topic, message) => {
@@ -653,9 +707,7 @@
       initCitySelector();
       applyHash();
       await loadGTFS();
-      if (mqttReady) {
-        updateMqttSubscription();
-      }
+      updateMqttSubscription();
     })();
 
   </script>
